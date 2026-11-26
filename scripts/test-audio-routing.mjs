@@ -54,6 +54,58 @@ function check(value, message) {
       failed++;
     }
   }
+  const { createTravelerDynamics } = await import(codeURL(compile("travelerDynamics.ts")));
+  await test("scratch receives the processed stereo mix once, ahead of master volume", async () => {
+    for (const traveler of [false, true]) {
+      // L/R on channels 1/2 are the audible mix; 3/4 tap the scratch node itself.
+      async function render(master, scratchGain, attached = true) {
+        const ctx = new OfflineAudioContext(4, 1024, 48000);
+        const dynamics = createTravelerDynamics(ctx);
+        dynamics.setEnabled(traveler);
+        dynamics.masterGain.gain.value = master;
+        const merger = ctx.createChannelMerger(4);
+        const tap = (node, offset) => {
+          const split = ctx.createChannelSplitter(2);
+          node.connect(split);
+          split.connect(merger, 0, offset);
+          split.connect(merger, 1, offset + 1);
+        };
+        const scratch = ctx.createGain();
+        scratch.gain.value = scratchGain;
+        const release = dynamics.insertBeforeMaster(scratch);
+        release();
+        release();
+        const detachAgain = dynamics.insertBeforeMaster(scratch);
+        release(); // stale cleanup must not disturb the new insertion
+        if (!attached) detachAgain();
+        tap(dynamics.output, 0);
+        tap(scratch, 2);
+        merger.connect(ctx.destination);
+        const source = ctx.createBufferSource();
+        source.buffer = ctx.createBuffer(2, ctx.length, ctx.sampleRate);
+        source.buffer.getChannelData(0).fill(0.25);
+        source.buffer.getChannelData(1).fill(-0.5);
+        source.connect(dynamics.input);
+        source.start();
+        const result = await ctx.startRendering();
+        return [0, 1, 2, 3].map(ch => result.getChannelData(ch)[768]);
+      }
+      const full = await render(1, 1);
+      const quiet = await render(0.25, 1);
+      const paused = await render(1, 0);
+      const detached = await render(1, 0, false);
+      for (const channel of [0, 1]) {
+        const capture = full[channel + 2];
+        check(Math.abs(capture) > 0.001, "missing scratch input");
+        check(Math.abs(quiet[channel + 2] - capture) < 1e-6, "master baked into scratch history");
+        check(Math.abs(full[channel] * 0.25 - quiet[channel]) < 1e-6, "master bypassed");
+        check(paused[channel] === 0, "dry live audio leaks around the paused scratch node");
+        check(Math.abs(full[channel] - detached[channel]) < 1e-6, "live path not restored after leaving");
+        check(detached[channel + 2] === 0, "scratch still receives audio after leaving");
+      }
+      check(full[0] > 0 && full[1] < 0, "stereo channels lost");
+    }
+  });
   for (const option of AUDIO_OUTPUT_CHANNELS.slice(0, 8)) {
     for (const mono of [false, true])
       await test(`${option.label}, ${mono ? "mono duplication" : "stereo separation"}`, async () => {

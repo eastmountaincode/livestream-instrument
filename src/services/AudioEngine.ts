@@ -10,10 +10,10 @@ import { createTravelerDynamics, TRAVELER_PEAK_CEILING } from "./travelerDynamic
  * volume controls and shared global Q (resonance). Notes activate across all streams.
  *
  * Signal chain per stream:
- *   audioElement → mono → filter(bandpass, Q) → voiceGain → levelMatch → sourceLevelGain → streamGain → EQ → limiter → masterGain → ...
+ *   audioElement → mono → filter(bandpass, Q) → voiceGain → levelMatch → sourceLevelGain → streamGain → EQ → limiter → pan
  *
  * Master chain:
- *   masterGain → compressor → Traveler compressor/limiter (or bypass) → analyser
+ *   mix → compressor → optional Traveler compression → optional scratch playback → masterGain → optional Traveler limiter → analyser
  *   → output routing/Traveler peak ceiling → destination
  */
 
@@ -235,6 +235,11 @@ export class AudioEngine {
 
   setOutputChannel(channel: AudioOutputChannel) {
     this.outputRouter.setChannel(channel);
+  }
+
+  /** Insert the scratch transport into the processed mix until its route closes. */
+  insertLiveScratch(node: AudioNode): () => void {
+    return this.travelerDynamics.insertBeforeMaster(node);
   }
 
   private ensureKeepAlive() {

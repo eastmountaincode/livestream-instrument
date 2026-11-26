@@ -41,6 +41,7 @@ interface ActiveStream {
   audio: HTMLAudioElement;
   hls?: Hls;
   stopBufferedStream?: () => void;
+  resumePlayback?: () => void;
   cleanup?: () => void;
   reconnectTimerId?: number;
   watchdogId?: number;
@@ -60,6 +61,7 @@ interface CleanupActiveStreamOptions {
 }
 
 export interface StreamConnectOptions {
+  audioElement?: HTMLAudioElement;
   reconnect?: boolean;
   reconnectAttempt?: number;
   hadSuccessfulPlayback?: boolean;
@@ -218,7 +220,7 @@ export function useStreamPlayback({
     let transportFailure: string | null = null;
     let lastBufferedEnd = 0;
     let lastDataAt = Date.now();
-    const audio = new Audio();
+    const audio = options.audioElement ?? new Audio();
     // Playback is explicit so autoplay cannot bypass the continuity buffer.
     audio.autoplay = false;
     audio.crossOrigin = 'anonymous';
@@ -380,6 +382,8 @@ export function useStreamPlayback({
         scheduleReconnect('Playback did not start');
       });
     };
+
+    stream.resumePlayback = startPlayback;
 
     const observeBuffer = () => {
       if (!isCurrentStream() || !bufferedPlayback) return;
@@ -727,7 +731,13 @@ export function useStreamPlayback({
     };
   }, [cleanupActiveStream]);
 
+  const resumePlayback = useCallback((sourceId: string) => {
+    void audioEngine.resume().catch(() => undefined);
+    activeStreams.current.get(sourceId)?.resumePlayback?.();
+  }, []);
+
   return {
+    resumePlayback,
     activeIds,
     wantedIds,
     statuses,

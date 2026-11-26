@@ -40,10 +40,39 @@ export function createTravelerDynamics(context: BaseAudioContext) {
   masterGain.connect(limiting.compressor);
   limiting.trim.connect(wetOutput).connect(output);
 
+  let inserted: AudioNode | null = null;
+  function routeMixTo(destination: AudioNode) {
+    dry.disconnect();
+    wet.disconnect();
+    dry.connect(destination);
+    wet.connect(destination);
+  }
+
   return {
     input,
     output,
     masterGain,
+    insertBeforeMaster(node: AudioNode): () => void {
+      if (inserted) throw new Error('The mix already has a scratch input.');
+      node.connect(masterGain);
+      try {
+        routeMixTo(node);
+      } catch (error) {
+        routeMixTo(masterGain);
+        node.disconnect(masterGain);
+        throw error;
+      }
+      inserted = node;
+      let attached = true;
+      return () => {
+        if (!attached) return;
+        attached = false;
+        inserted = null;
+        routeMixTo(masterGain);
+        // The scratch worklet owns its only output and may already have been disposed.
+        node.disconnect();
+      };
+    },
     setEnabled(enabled: boolean) {
       // Only change the bus at mode boundaries, never on a source-key press.
       dry.gain.setValueAtTime(enabled ? 0 : 1, context.currentTime);

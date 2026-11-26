@@ -97,8 +97,8 @@ async function readStreamCandidateError(response: Response): Promise<string> {
   return `Failed to load stream candidates: ${response.status}`;
 }
 
-export async function fetchAcceptedLiveSources(): Promise<LiveSourcesResult> {
-  const response = await fetch('/api/stream-candidates', { cache: 'no-store' });
+export async function fetchAcceptedLiveSources(signal?: AbortSignal): Promise<LiveSourcesResult> {
+  const response = await fetch('/api/stream-candidates', { cache: 'no-store', signal });
   if (!response.ok) {
     throw new Error(await readStreamCandidateError(response));
   }

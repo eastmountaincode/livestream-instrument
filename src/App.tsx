@@ -227,6 +227,7 @@ function App() {
         >
           {loading ? 'Connecting...' : hasSavedStreams ? 'Resume Session' : 'Start'}
         </button>
+        <a href="/scratch" className="text-sm underline underline-offset-4">Scratch</a>
       </div>
     );
   }
@@ -246,9 +247,10 @@ function App() {
       )}
 
       <div className="sticky top-0 z-30 border-b border-ink bg-ground">
-        <header className="mx-auto grid max-w-[1120px] grid-cols-[auto_minmax(0,1fr)] items-end gap-2 px-4 py-2 md:grid-cols-[auto_minmax(280px,1fr)] md:py-3">
+        <header className="mx-auto grid max-w-[1120px] grid-cols-[auto_minmax(0,1fr)_auto] items-end gap-2 px-4 py-2 md:grid-cols-[auto_minmax(280px,1fr)_auto] md:py-3">
           <h1 className="brand-title text-2xl leading-none text-copy md:text-5xl">Cicada</h1>
           <Visualizer />
+          <a href="/scratch" className="self-center px-1 py-2 font-mono text-xs underline underline-offset-4">Scratch</a>
         </header>
       </div>
 

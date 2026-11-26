@@ -10,7 +10,8 @@ const MIDI_SOURCE = 'midi';
 const PITCH_BEND_RANGE_SEMITONES = 12;
 const PAD_MIDI_CHANNEL = 10;
 
-export type MidiDeviceInfo = { id: string; name: string };
+export type MidiDeviceInfo = { id: string; name: string; manufacturer?: string };
+type InputCapture = (input: MIDIInput, event: MIDIMessageEvent) => boolean;
 export type MidiUpdateCallback = () => void;
 export type MidiNoteEvent = {
   type: 'on' | 'off';
@@ -34,6 +35,7 @@ interface HeldMidiNote {
 class MidiService {
   private access: MIDIAccess | null = null;
   private selectedInput: MIDIInput | null = null;
+  private inputCapture: InputCapture | null = null;
   private selectedOutput: MIDIOutput | null = null;
   private listeners: MidiUpdateCallback[] = [];
   private messageCallbacks: ((event: MidiMessageEventInfo) => void)[] = [];
@@ -104,7 +106,9 @@ class MidiService {
     if (!this.access) return [];
     const result: MidiDeviceInfo[] = [];
     this.access.inputs.forEach((input) => {
-      result.push({ id: input.id, name: input.name || input.id });
+      if (input.state !== 'disconnected') {
+        result.push({ id: input.id, name: input.name || input.id, manufacturer: input.manufacturer || undefined });
+      }
     });
     return result;
   }
@@ -178,6 +182,14 @@ class MidiService {
     for (const [note, state] of this.activeNotes) {
       audioEngine.updateNoteSourceVelocity(note, this.scaleVelocity(state.velocity), MIDI_SOURCE);
     }
+  }
+
+  /** A route can consume messages from its dedicated controller before instrument mappings. */
+  captureInput(handler: InputCapture) {
+    this.inputCapture = handler;
+    return () => {
+      if (this.inputCapture === handler) this.inputCapture = null;
+    };
   }
 
   onCC(cb: (cc: number, value: number) => void) {
@@ -339,6 +351,7 @@ class MidiService {
     const input = eventTarget && 'id' in eventTarget && 'name' in eventTarget
       ? eventTarget as MIDIInput
       : undefined;
+    if (input && this.inputCapture?.(input, e as MIDIMessageEvent)) return;
     const inputId = input?.id;
     const inputName = input?.name || input?.id;
     this.notifyMessage({
