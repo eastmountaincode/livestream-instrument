@@ -34,20 +34,25 @@ function near(a, b, message) {
   assert.ok(Math.abs(a - b) < 1e-5, message + ': ' + a + ' vs ' + b);
 }
 
-render(110);
+const beforeCapture = render(110);
+assert.equal(beforeCapture[0][0], Math.fround(sample(0)), 'monitor passes the first input sample before stream status is ready');
+assert.equal(deck.state.followingLive, true);
 assert.equal(deck.state.liveSeconds, 0, 'capture starts explicitly');
 command('record', { value: true });
 render(500);
 const [left, right] = render(500);
-near(left[400], sample(151), 'normal playback reads the earlier input sample at 1x');
-near(right[400], -sample(151), 'right and left channels stay distinct');
+for (let i = 0; i < left.length; i++) {
+  assert.equal(left[i], Math.fround(sample(500 + i)), 'left monitor samples match the incoming bus exactly');
+  assert.equal(right[i], Math.fround(-sample(500 + i)), 'right monitor samples match the incoming bus exactly');
+}
 near(deck.state.liveSeconds, 1, 'live edge');
-near(deck.state.positionSeconds, .251, 'initial headroom');
+near(deck.state.positionSeconds, 1, 'no added monitor delay');
 assert.ok(deck.state.peaks.some(value => value > 0.2), 'waveform describes the captured audio');
 command('play', { value: false });
 const held = render(128)[0];
 assert.ok(held.subarray(8).every(x => x === 0), 'holding a sample goes silent');
 const heldAt = deck.position;
+assert.equal(deck.state.followingLive, false, 'hold detaches the read head from live');
 command('scrub', { delta: -.08, elapsed: .04 });
 const rewound = render(40)[0];
 near(rewound[20], sample(heldAt - 40), 'reverse produces reversed source samples');
@@ -72,6 +77,14 @@ command('release');
 const afterRelease = deck.position;
 render(32);
 assert.equal(deck.position, afterRelease, 'releasing a manual scratch restores prior pause');
+// Normal speed after a fractional manual position must not leave a linear
+// interpolation filter on every sample of the recorded chord.
+command('play', { value: true });
+const snappedFrame = Math.round(afterRelease);
+const replay = render(32);
+for (let i = 5; i < 32; i++) {
+  assert.equal(replay[0][i], Math.fround(sample(snappedFrame + i)), '1x history is sample-exact after a fractional scratch');
+}
 command('record', { value: false });
 const droppedAt = deck.writeFrame;
 command('play', { value: true });
@@ -84,6 +97,45 @@ command('record', { value: true });
 const resumed = render(128, true, true);
 near(resumed[0][64], sample(droppedAt + 64), 'live follows the resumed source');
 near(resumed[1][64], resumed[0][64], 'mono reaches both channels');
+command('cut', { value: true });
+const cutFrom = deck.writeFrame;
+const cut = render(400);
+assert.ok(cut[0][0] !== 0 && cut[0].subarray(4).every(x => x === 0), 'four-millisecond cut fade reaches silence');
+assert.ok(cut[1].subarray(4).every(x => x === 0), 'both output channels cut');
+assert.equal(deck.state.cut, true);
+assert.equal(deck.state.recording, true);
+assert.equal(deck.writeFrame, cutFrom + 400, 'the incoming stereo signal continues recording during a cut');
+assert.equal(deck.position, deck.writeFrame, 'cutting does not hold the transport');
+command('seek', { behind: .25 });
+const archived = deck.position;
+command('cut', { value: false });
+const recovered = render(150);
+for (let i = 5; i < recovered[0].length; i++) {
+  assert.equal(recovered[0][i], Math.fround(sample(archived + i)), 'previously cut frames remain in history');
+  assert.equal(recovered[1][i], Math.fround(-sample(archived + i)), 'previously cut stereo image remains intact');
+}
+command('cut', { value: true });
+command('play', { value: false });
+const beforeMutedScratch = deck.position;
+command('scrub', { delta: -.050, elapsed: .025 });
+const mutedScratch = render(25);
+assert.ok(mutedScratch[0].subarray(4).every(x => x === 0), 'fader cuts scratching as well as live sound');
+near(deck.position, beforeMutedScratch - 50, 'manual travel continues when cut');
+command('cut', { value: false });
+command('live');
+const liveFrom = deck.writeFrame;
+const direct = render(110);
+assert.equal(deck.state.followingLive, true);
+for (let i = 5; i < direct[0].length; i++) {
+  assert.equal(direct[0][i], Math.fround(sample(liveFrom + i)), 'return to stream uses actual current samples');
+}
+command('play', { value: false });
+command('seek', { behind: 0 });
+command('play', { value: true });
+const motorFromLive = deck.writeFrame;
+const steadyForward = render(110);
+assert.equal(deck.state.followingLive, true, 'resuming 1x at the newest recorded frame relocks the monitor');
+assert.equal(steadyForward[0][10], Math.fround(sample(motorFromLive + 10)), 'steady motor at the live edge does not resample');
 command('play', { value: false });
 for (let i = 0; i < 650; i++) render(100);
 assert.equal(deck.state.capacitySeconds, 60);
@@ -104,4 +156,4 @@ near(deck.state.liveSeconds, 0, 'changing source clears capture history');
 assert.ok(deck.state.peaks.every(x => x === 0), 'old waveform clears with a new source');
 command('dispose');
 assert.equal(deck.process([[]], [[new Float32Array(32), new Float32Array(32)]]), false);
-console.log('PASS live scratch: stereo 1x playback, reverse, fractional jog, hold, live edge, 60-second wrap, source recovery and disposal');
+console.log('PASS live scratch: exact stereo monitor and 1x history, fader cut without capture loss, reverse, hold, stream boundaries, 60-second wrap and disposal');

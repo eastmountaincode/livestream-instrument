@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useEffect, useMemo, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { Minus, Plus } from 'lucide-react';
 import { audioEngine } from '../services/AudioEngine';
+import { CHORD_PAD_SOURCE, playChordPadNotes } from '../services/chordPadVoice';
 import { midiService } from '../services/MidiService';
 import { webrtcService } from '../services/WebRTCService';
 import { getChordBank, getChordPadState, getChordPadTight, saveChordPadTight, saveChordBank, saveChordPadState, type ChordPadState } from '../services/storage';
@@ -23,7 +24,6 @@ import {
   type ChordSpec,
 } from '../music/chords';
 
-const CHORD_PAD_SOURCE = 'chord-pad';
 const COMMON_CHORD_TYPES = ['maj', 'min', 'maj7', 'min7', 'min9', 'maj9', 'min11', 'sus4'];
 const MPK_MINI_IV_PAD_NOTES = [36, 37, 38, 39, 40, 41, 42, 43];
 const MPK_MINI_IV_PAD_INDEX = new Map(MPK_MINI_IV_PAD_NOTES.map((note, index) => [note, index]));
@@ -107,21 +107,12 @@ export function ChordPad({
     if (!streamConnected || !audioEngine.isStreamConnected()) return false;
 
     const previousNotes = prevNotes.current;
-    const acceptedNotes: number[] = [];
-
     for (const n of previousNotes) {
       webrtcService.sendNoteOff(n);
     }
 
-    audioEngine.allNotesOff(CHORD_PAD_SOURCE);
-
-    for (const n of notes) {
-      const scaledVelocity = scaleChordVelocity(velocity, inputVolume);
-      const accepted = audioEngine.noteOn(n, scaledVelocity, CHORD_PAD_SOURCE);
-      if (!accepted) continue;
-      webrtcService.sendNoteOn(n, velocity);
-      acceptedNotes.push(n);
-    }
+    const acceptedNotes = playChordPadNotes(notes, velocity, inputVolume);
+    for (const note of acceptedNotes) webrtcService.sendNoteOn(note, velocity);
     prevNotes.current = acceptedNotes;
     return acceptedNotes.length > 0;
   }, [inputVolume, streamConnected]);

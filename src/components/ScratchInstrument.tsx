@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useStreamPlayback } from '../hooks/useStreamPlayback';
-import { buildChordNotes, CHORD_TYPES, DEFAULT_CHORD, DEFAULT_CHORD_VELOCITY, NOTE_NAMES } from '../music/chords';
+import { buildChordNotes, CHORD_TYPES, DEFAULT_CHORD, DEFAULT_CHORD_VELOCITY, normalizeChordSpec, NOTE_NAMES } from '../music/chords';
+import { getTravelerSources } from '../music/worldTraveler';
 import { audioEngine } from '../services/AudioEngine';
+import { CHORD_PAD_SOURCE, playChordPadNotes } from '../services/chordPadVoice';
 import { createLiveScratch, type LiveScratch, type ScratchState } from '../services/liveScratch';
 import { midiService } from '../services/MidiService';
-import { getChordPadState, getGlobalFilterQ, getGlobalFilters, getHarmonicEvidenceSettings, getMasterVolume, getToneMode } from '../services/storage';
+import { endTemporaryStreamSettings, getChordPadState, getChordPadTight, getChordPadVolume, getGlobalFilterQ, getGlobalFilters, getHarmonicEvidenceSettings, getMasterVolume, getTravelerOctave } from '../services/storage';
 import { fetchAcceptedLiveSources, type LiveSource } from '../services/streams';
+import { beginTravelerStationSettings } from '../services/travelerStationSettings';
 import { attachWowScratchMidi } from '../services/wowScratchMidi';
 import { ScratchWaveform } from './ScratchWaveform';
-
-const voice = 'scratch-chord';
 
 // Some browsers grant playback per media element and only during a user gesture.
 // Prime this station's element now; the shared stream player fills it later.
@@ -34,15 +35,21 @@ export default function ScratchInstrument() {
   const [starting, setStarting] = useState(false);
   const [audioError, setAudioError] = useState('');
   const [state, setState] = useState<ScratchState | null>(null);
-  const [initialChord] = useState(getChordPadState);
-  const [root, setRoot] = useState(initialChord?.selectedRoot ?? DEFAULT_CHORD.root);
-  const [chord, setChord] = useState(initialChord?.selectedType ?? DEFAULT_CHORD.type);
-  const inversion = initialChord?.inversion ?? 0;
+  const [initialChord] = useState(() => {
+    const saved = getChordPadState();
+    return saved ? normalizeChordSpec({ root: saved.selectedRoot, type: saved.selectedType, inversion: saved.inversion }) : DEFAULT_CHORD;
+  });
+  const [root, setRoot] = useState(initialChord.root);
+  const [chord, setChord] = useState(initialChord.type);
+  const inversion = initialChord.inversion;
   const [resonance, setResonance] = useState(getGlobalFilterQ);
   const [volume, setVolume] = useState(getMasterVolume);
   const [midi, setMidi] = useState<'off' | 'requesting' | 'on' | 'denied'>('off');
   const [device, setDevice] = useState<string | null>(null);
+  const [faderCut, setFaderCut] = useState<boolean | null>(null);
+  const physicalCut = useRef<boolean | null>(null);
   const session = useRef<LiveScratch | null>(null);
+  const pauseButton = useRef<HTMLButtonElement>(null);
   const detach = useRef<(() => void) | null>(null);
   const generation = useRef(0);
   const midiEnabled = useRef(false);
@@ -55,7 +62,8 @@ export default function ScratchInstrument() {
   const { connect, disconnect, resumePlayback, activeIds, statuses } = useStreamPlayback();
   const station = stations.find(item => item.id === stationId);
   const phase = statuses[stationId]?.phase ?? 'idle';
-  const receiving = activeIds.has(stationId) && phase === 'playing';
+  const stationActive = activeIds.has(stationId);
+  const receiving = stationActive && phase === 'playing';
   const getController = useCallback(() => session.current, []);
 
   useEffect(() => {
@@ -66,7 +74,7 @@ export default function ScratchInstrument() {
         const locus = sources.filter(item => /locus sonus/i.test(item.source ?? ''));
         if (!locus.length) throw new Error('No Locus Sonus stations available.');
         setStations(locus);
-        setStationId(locus.find(item => item.id === 'locus-flucc-wien')?.id ?? locus[0].id);
+        setStationId(getTravelerSources(locus)[0]?.id ?? locus[0].id);
       })
       .catch(error => {
         if (!cancel.signal.aborted) setCatalogError(error instanceof Error && error.message.startsWith('No Locus') ? error.message : 'Couldn’t load the station list.');
@@ -77,7 +85,7 @@ export default function ScratchInstrument() {
   const closeAudio = useCallback(() => {
     generation.current++;
     if (session.current) {
-      audioEngine.allNotesOff(voice);
+      audioEngine.allNotesOff(CHORD_PAD_SOURCE);
       detach.current?.();
       session.current.dispose();
     }
@@ -114,7 +122,11 @@ export default function ScratchInstrument() {
       if (id !== generation.current) { controller.dispose(); return; }
       session.current = controller;
       detach.current = audioEngine.insertLiveScratch(controller.node);
-      audioEngine.setToneMode(getToneMode());
+      controller.setCut(midiEnabled.current && physicalCut.current === true);
+      audioEngine.setChordPadTight(getChordPadTight());
+      audioEngine.setTravelerOctave(getTravelerOctave());
+      audioEngine.setFilterQ(resonance);
+      audioEngine.setMasterVolume(volume);
       audioEngine.setHarmonicEvidenceSettings(getHarmonicEvidenceSettings());
       audioEngine.setGlobalFilters(getGlobalFilters());
       setRunning(true);
@@ -131,12 +143,16 @@ export default function ScratchInstrument() {
     audio?.setRecording(false);
     dragging.current = false;
     audio?.reset();
-    audio?.setPlaying(true);
+    audio?.goLive();
+    beginTravelerStationSettings([station.id]);
+    audioEngine.setTravelerSource(station.id);
     void connect(station, { audioElement: primedAudio.current ?? undefined, useProxyFallback: station.url?.startsWith('http:') });
     primedAudio.current = null;
     return () => {
       if (session.current === audio) audio?.setRecording(false);
       disconnect(station.id);
+      endTemporaryStreamSettings();
+      audioEngine.setTravelerSource(null);
     };
   }, [running, station, connect, disconnect]);
 
@@ -144,38 +160,54 @@ export default function ScratchInstrument() {
     if (receiving) {
       // A station selected here stays audible even if muted in Cicada's mixer.
       audioEngine.setStreamMuted(stationId, false);
-      if (audioEngine.getStreamVolume(stationId) === 0) audioEngine.setStreamVolume(stationId, 1);
     }
     session.current?.setRecording(receiving);
   }, [receiving, stationId, running]);
 
   useEffect(() => {
-    if (!running) return;
-    for (const note of buildChordNotes({ root, type: chord, inversion })) audioEngine.noteOn(note, DEFAULT_CHORD_VELOCITY, voice);
-    return () => audioEngine.allNotesOff(voice);
-  }, [running, root, chord, inversion]);
+    if (!running || !stationActive) return;
+    playChordPadNotes(buildChordNotes({ root, type: chord, inversion }), DEFAULT_CHORD_VELOCITY, getChordPadVolume());
+    return () => audioEngine.allNotesOff(CHORD_PAD_SOURCE);
+  }, [running, stationActive, stationId, root, chord, inversion]);
 
   useEffect(() => { if (running) audioEngine.setFilterQ(resonance); }, [running, resonance]);
   useEffect(() => { if (running) audioEngine.setMasterVolume(volume); }, [running, volume]);
 
   useEffect(() => {
+    function claimPlatter() {
+      if (!midiEnabled.current || !hasHistory.current || dragging.current) return false;
+      if (!platterActive.current) {
+        playBeforePlatter.current = transportPlaying.current;
+        session.current?.setPlaying(false);
+        platterActive.current = true;
+      }
+      return true;
+    }
     const release = attachWowScratchMidi({
       onDeviceChange(name) {
         setDevice(name);
-        if (!name && platterActive.current) {
+        physicalCut.current = null;
+        setFaderCut(null);
+        session.current?.setCut(false);
+        if (platterActive.current) {
           platterActive.current = false;
           session.current?.setPlaying(playBeforePlatter.current);
         }
       },
-      onMove(delta, elapsed) {
-        if (!midiEnabled.current || !hasHistory.current || dragging.current) return;
-        if (!platterActive.current) {
-          playBeforePlatter.current = transportPlaying.current;
-          session.current?.setPlaying(false);
-        }
-        platterActive.current = true;
-        session.current?.scrubBy(delta, elapsed);
+      onCutChange(cut) {
+        physicalCut.current = cut;
+        setFaderCut(cut);
+        if (midiEnabled.current) session.current?.setCut(cut);
       },
+      onMove(delta, elapsed) {
+        if (claimPlatter()) session.current?.scrubBy(delta, elapsed);
+      },
+      onSteadyForward() {
+        if (!platterActive.current || !midiEnabled.current || dragging.current) return;
+        platterActive.current = false;
+        session.current?.setPlaying(playBeforePlatter.current);
+      },
+      onPlatterHold() { claimPlatter(); },
     });
     return () => { midiEnabled.current = false; release(); };
   }, []);
@@ -183,6 +215,7 @@ export default function ScratchInstrument() {
   async function toggleMidi() {
     if (midi === 'on') {
       midiEnabled.current = false;
+      session.current?.setCut(false);
       if (platterActive.current) session.current?.setPlaying(playBeforePlatter.current);
       platterActive.current = false;
       setMidi('off');
@@ -191,7 +224,22 @@ export default function ScratchInstrument() {
     setMidi('requesting');
     const allowed = await midiService.init();
     midiEnabled.current = allowed;
+    session.current?.setCut(allowed && physicalCut.current === true);
     setMidi(allowed ? 'on' : 'denied');
+  }
+
+  function togglePlaybackHere() {
+    const resume = platterActive.current || !transportPlaying.current;
+    platterActive.current = false;
+    transportPlaying.current = resume;
+    session.current?.setPlaying(resume);
+  }
+
+  function returnToStream() {
+    platterActive.current = false;
+    transportPlaying.current = true;
+    session.current?.goLive();
+    pauseButton.current?.focus({ preventScroll: true });
   }
 
   const history = !!state && state.liveSeconds > state.oldestSeconds;
@@ -221,16 +269,18 @@ export default function ScratchInstrument() {
         <ScratchWaveform key={stationId} state={state} controller={getController} onGesture={(active, playing) => { dragging.current = active; platterActive.current = false; transportPlaying.current = playing; }} />
         <div className="scratch-transport">
           <div className="scratch-buttons">
-            <button type="button" disabled={!history} onClick={() => { platterActive.current = false; transportPlaying.current = !state?.playing; session.current?.setPlaying(transportPlaying.current); }}>
-              {state?.playing && history ? 'Pause' : 'Play'}
-            </button>
-            <button type="button" disabled={!history} onClick={() => { platterActive.current = false; transportPlaying.current = true; session.current?.goLive(); }}>Go live</button>
+            {history && <>
+              <button type="button" ref={pauseButton} onClick={togglePlaybackHere} aria-describedby="scratch-gesture">{state.playing ? 'Pause here' : 'Resume from here'}</button>
+              {!state.followingLive && <button type="button" onClick={returnToStream}>Return to live stream</button>}
+            </>}
           </div>
           <div className="scratch-midi">
             {midiSupported && <button type="button" disabled={midi === 'requesting'} onClick={toggleMidi}>{midi === 'on' ? 'Disconnect WOW' : midi === 'requesting' ? 'Connecting…' : 'Connect WOW'}</button>}
-            <span role="status">{!midiSupported ? 'Web MIDI unavailable in this browser' : midi === 'on' ? device ?? 'Waiting for WOW' : midi === 'denied' ? 'MIDI access unavailable' : ''}</span>
+            {midi === 'on' && device && <span className="scratch-fader">Fader {faderCut === null ? '—' : faderCut ? 'cut' : 'open'}</span>}
+            <span role="status">{!midiSupported ? 'Web MIDI unavailable in this browser' : midi === 'on' && !device ? 'Waiting for WOW' : midi === 'denied' ? 'MIDI access unavailable' : ''}</span>
           </div>
         </div>
+        {midi === 'on' && device && <p className="scratch-hint">Slide the WOW fader fully left to cut the sound. Move it off the stop to hear it again.</p>}
         <div className="scratch-effects">
           <label className="scratch-field"><span>Root</span><select value={root} onChange={e => setRoot(Number(e.target.value))}>{NOTE_NAMES.map((n, i) => <option key={n} value={i}>{n}</option>)}</select></label>
           <label className="scratch-field"><span>Chord</span><select value={chord} onChange={e => setChord(e.target.value)}>{Object.entries(CHORD_TYPES).map(([key, c]) => <option key={key} value={key}>{c.label}</option>)}</select></label>

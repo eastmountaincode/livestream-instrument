@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { audioEngine } from '../services/AudioEngine';
 import { midiService } from '../services/MidiService';
-import { beginTemporaryStreamSettings, endTemporaryStreamSettings, getStreamSettings, getTravelerOctave, saveTravelerOctave, normalizeTravelerOctave, type StreamSettings } from '../services/storage';
+import { endTemporaryStreamSettings, getStreamSettings, getTravelerOctave, saveTravelerOctave, normalizeTravelerOctave, type StreamSettings } from '../services/storage';
+import { beginTravelerStationSettings, readStationSettings } from '../services/travelerStationSettings';
 import type { LiveSource } from '../services/streams';
 import type { StreamConnectOptions } from './useStreamPlayback';
 import { getTravelerSources, travelerSourceForNote, type TravelerSource } from '../music/worldTraveler';
@@ -12,17 +13,6 @@ interface Props {
   activeIds: Set<string>;
   connect: (source: LiveSource, options?: StreamConnectOptions) => Promise<void>;
   disconnect: (id: string) => void;
-}
-
-function readSettings(id: string): StreamSettings {
-  const match = audioEngine.getStreamLevelMatch(id);
-  return {
-    filterQ: audioEngine.getFilterQ(), levelMatch: match.enabled,
-    levelMatchReferenceQ: match.referenceQ,
-    volume: audioEngine.getStreamVolume(id), pan: audioEngine.getStreamPan(id),
-    highPassFreq: audioEngine.getStreamHighPass(id), lowPassFreq: audioEngine.getStreamLowPass(id),
-    octaveShift: audioEngine.getStreamOctave(id), muted: audioEngine.getStreamMuted(id),
-  };
 }
 
 function restoreSettings(id: string, settings: StreamSettings) {
@@ -70,12 +60,9 @@ export function useWorldTraveler({ sources, wantedIds, activeIds, connect, disco
       return;
     }
     if (slots.length === 0) return;
-    const settings = new Map(Array.from(wantedIds, id => [id, activeIds.has(id) ? readSettings(id) : getStreamSettings(id) ?? readSettings(id)]));
+    const settings = new Map(Array.from(wantedIds, id => [id, activeIds.has(id) ? readStationSettings(id) : getStreamSettings(id) ?? readStationSettings(id)]));
     session.current = { wanted: new Set(wantedIds), settings, slots };
-    const travelerSettings = new Map(slots.map(slot => [
-      slot.id, settings.get(slot.id) ?? getStreamSettings(slot.id) ?? readSettings(slot.id),
-    ]));
-    beginTemporaryStreamSettings(travelerSettings);
+    beginTravelerStationSettings(slots.map(slot => slot.id), settings);
     midiService.setKeyboardSelectionMode(true);
     const firstId = slots[0].id;
     // Restore remembered gains before opening the first destination's gate.

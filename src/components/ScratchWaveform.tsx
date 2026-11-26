@@ -13,7 +13,10 @@ export function ScratchWaveform({ state, controller, onGesture }: Props) {
   const behind = state ? Math.max(0, state.liveSeconds - state.positionSeconds) : 0;
   const cursor = span > 0 ? Math.max(0, Math.min(1, 1 - behind / span)) : 0;
   const history = span > 0;
-  const position = behind < 0.1 ? 'Live' : `${behind.toFixed(1)} s behind live`;
+  const offset = `${behind.toFixed(1)} s behind live`;
+  let position = offset;
+  if (state?.followingLive) position = 'Live stream';
+  else if (state && !state.playing && !state.scrubbing) position = `Paused, ${offset}`;
 
   function grab(event: PointerEvent<HTMLDivElement>) {
     const audio = controller();
@@ -82,7 +85,7 @@ export function ScratchWaveform({ state, controller, onGesture }: Props) {
         {history && <span className="scratch-head" style={{ left: `clamp(0px, ${cursor * 100}%, calc(100% - 2px))` }} />}
       </div>
       <div className="scratch-scale" aria-hidden="true"><span>{history ? `−${span.toFixed(0)} s` : '0 s'}</span><span>Live</span></div>
-      <p className="scratch-hint" id="scratch-gesture">Drag to scratch the last minute. Use the arrow keys to move one second at a time.</p>
+      <p className="scratch-hint" id="scratch-gesture">Drag to scratch the last minute, or use the arrow keys to seek. The stream keeps recording while you scratch or pause.</p>
     </section>
   );
 }

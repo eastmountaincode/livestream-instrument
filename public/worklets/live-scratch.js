@@ -17,6 +17,8 @@ class LiveScratchProcessor extends AudioWorkletProcessor {
     this.statusInterval = Math.max(1, Math.round(sampleRate / 10));
     this.recording = false;
     this.playing = true;
+    this.cut = false;
+    this.cutGain = 1;
     this.closed = false;
     this.lastLeft = 0;
     this.lastRight = 0;
@@ -33,11 +35,12 @@ class LiveScratchProcessor extends AudioWorkletProcessor {
     this.scrubbing = false;
     this.releasing = false;
     this.graceRemaining = 0;
-    this.primed = false;
-    this.gain = 0;
+    this.followingLive = this.playing;
+    this.gain = this.playing ? 1 : 0;
     this.nextStatus = 0;
     this.peakRing.fill(0);
     this.fadeFromCurrent();
+    if (!this.lastLeft && !this.lastRight) this.fade = 0;
   }
 
   fadeFromCurrent() {
@@ -60,14 +63,24 @@ class LiveScratchProcessor extends AudioWorkletProcessor {
       case 'record':
         this.recording = data.value === true;
         break;
+      case 'cut':
+        this.cut = data.value === true;
+        break;
       case 'play':
         this.finishScrub();
         this.playing = data.value === true;
+        if (!this.playing && this.followingLive) {
+          this.position = newest;
+          this.followingLive = false;
+        } else if (this.playing && !this.scrubbing && Math.round(this.position) >= newest) {
+          this.followingLive = true;
+        }
         break;
       case 'scrub': {
         if (!this.writeFrame || !Number.isFinite(data.delta) || data.delta === 0) return;
         if (!this.scrubbing) this.target = this.position;
-        this.primed = this.scrubbing = true;
+        this.followingLive = false;
+        this.scrubbing = true;
         this.releasing = false;
         this.target = clamp(this.target + data.delta * sampleRate, oldest, newest);
         const interval = clamp(Number.isFinite(data.elapsed) ? data.elapsed : 1 / 60, 0.004, 0.050);
@@ -88,11 +101,12 @@ class LiveScratchProcessor extends AudioWorkletProcessor {
       case 'seek':
       case 'live':
         if (data.type === 'seek' && !Number.isFinite(data.behind)) return;
+        if (data.type === 'live' && this.followingLive) break;
         this.fadeFromCurrent();
-        this.position = data.type === 'live' ? newest : clamp(newest - data.behind * sampleRate, oldest, newest);
+        this.followingLive = data.type === 'live';
+        this.position = data.type === 'live' ? this.writeFrame : clamp(newest - data.behind * sampleRate, oldest, newest);
         this.scrubbing = false;
         this.releasing = false;
-        this.primed = true;
         if (data.type === 'live') this.playing = true;
         break;
       case 'reset':
@@ -123,6 +137,8 @@ class LiveScratchProcessor extends AudioWorkletProcessor {
       playing: this.playing,
       recording: this.recording,
       scrubbing: this.scrubbing,
+      followingLive: this.followingLive,
+      cut: this.cut,
       peaks: this.peaks,
     });
   }
@@ -147,48 +163,65 @@ class LiveScratchProcessor extends AudioWorkletProcessor {
         this.writeFrame++;
         if (++this.writeIndex === this.capacity) this.writeIndex = 0;
       }
-      // A short recorded lead gives the first forward jog somewhere to go.
-      if (!this.primed && this.writeFrame >= Math.round(sampleRate * 0.75)) this.primed = true;
       const oldest = Math.max(0, this.writeFrame - this.capacity);
       const newest = Math.max(0, this.writeFrame - 1);
       this.position = clamp(this.position, oldest, newest);
       let step = 0;
-      if (this.primed && this.writeFrame) {
-        if (this.scrubbing) {
-          this.target = clamp(this.target, oldest, newest);
-          const remaining = this.target - this.position;
-          step = Math.sign(remaining) * Math.min(Math.abs(remaining), Math.abs(this.step));
-          if (!remaining && this.releasing) this.scrubbing = this.releasing = false;
-        }
-        if (!this.scrubbing && this.playing) step = 1;
+      if (this.scrubbing) {
+        this.target = clamp(this.target, oldest, newest);
+        const remaining = this.target - this.position;
+        step = Math.sign(remaining) * Math.min(Math.abs(remaining), Math.abs(this.step));
+        if (!remaining && this.releasing) this.scrubbing = this.releasing = false;
+      }
+      if (!this.scrubbing && this.playing) {
+        // Normal-speed replay reads whole recorded frames. Keeping a sub-frame
+        // offset from the last manual turn would filter the high frequencies.
+        this.position = Math.round(this.position);
+        if (capture && this.position === newest) this.followingLive = true;
+        step = 1;
       }
 
-      const frame = Math.floor(this.position);
-      const ix = frame % this.capacity;
-      const fraction = this.position - frame;
-      const next = frame < newest ? (ix + 1 === this.capacity ? 0 : ix + 1) : ix;
-      let l = this.left[ix] + fraction * (this.left[next] - this.left[ix]);
-      let r = this.right[ix] + fraction * (this.right[next] - this.right[ix]);
-      // Holding a fixed frame must go quiet; sustained DC here would click on release.
-      const moving = step !== 0 && (step < 0 || this.position < newest || capture);
-      // A slightly late MIDI packet should not pulse the output gain.
-      if (moving) this.graceRemaining = this.scrubbing ? this.packetGrace : 0;
-      const betweenPackets = this.scrubbing && this.graceRemaining > 0;
-      if (!moving && betweenPackets) this.graceRemaining--;
-      this.gain = moving || betweenPackets ? Math.min(1, this.gain + this.fadeStep) : Math.max(0, this.gain - this.fadeStep);
-      l *= this.gain;
-      r *= this.gain;
+      let l, r;
+      if (this.followingLive) {
+        // Monitor the actual post-effect bus, including tails between stream
+        // status updates. MIDI timing and ring interpolation have no part here.
+        l = inL?.[i] ?? 0;
+        r = inR?.[i] ?? 0;
+        this.gain = 1;
+        this.position = this.writeFrame;
+      } else {
+        const frame = Math.floor(this.position);
+        const ix = frame % this.capacity;
+        const fraction = this.position - frame;
+        l = this.left[ix];
+        r = this.right[ix];
+        if (fraction && frame < newest) {
+          const next = ix + 1 === this.capacity ? 0 : ix + 1;
+          l += fraction * (this.left[next] - l);
+          r += fraction * (this.right[next] - r);
+        }
+        // A held frame must go quiet; packet jitter should not pulse the gain.
+        const moving = step !== 0 && (step < 0 || this.position < newest || capture);
+        if (moving) this.graceRemaining = this.scrubbing ? this.packetGrace : 0;
+        const betweenPackets = this.scrubbing && this.graceRemaining > 0;
+        if (!moving && betweenPackets) this.graceRemaining--;
+        this.gain = moving || betweenPackets ? Math.min(1, this.gain + this.fadeStep) : Math.max(0, this.gain - this.fadeStep);
+        l *= this.gain;
+        r *= this.gain;
+        this.position = clamp(this.position + step, oldest, this.scrubbing ? newest : this.writeFrame);
+      }
       if (this.fade > 0) {
         l += this.fade * (this.oldLeft - l);
         r += this.fade * (this.oldRight - r);
         this.fade = Math.max(0, this.fade - this.fadeStep);
       }
-      outL[i] = this.lastLeft = l;
-      if (outR) outR[i] = r;
+      this.lastLeft = l;
       this.lastRight = r;
-      // One-past-latest is the next normal playback frame. For scrubbing the
-      // cursor always names an existing recorded frame.
-      this.position = clamp(this.position + step, oldest, this.scrubbing ? newest : this.writeFrame);
+      // Apply the fader after capture and playback, so cut material can be
+      // scratched later and both the stream and playhead keep advancing.
+      this.cutGain = this.cut ? Math.max(0, this.cutGain - this.fadeStep) : Math.min(1, this.cutGain + this.fadeStep);
+      outL[i] = l * this.cutGain;
+      if (outR) outR[i] = r * this.cutGain;
     }
     this.nextStatus -= outL.length;
     if (this.nextStatus <= 0) {

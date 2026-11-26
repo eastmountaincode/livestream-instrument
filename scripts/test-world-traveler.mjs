@@ -323,3 +323,29 @@ engine.setTravelerSource(null);
 assert.ok([...engine.channels.values()].every(ch => ch.rendering), 'normal mode restores all source processing');
 for (const cleanup of cleanups) cleanup();
 console.log('World Traveler checks passed: repeating two-octave mappings, unique source connections, tight/soft switching, silent outages, reconnect, held chords, persistent manual gains, temporary tone edits, normal-mix restoration, repeated transitions.');
+
+// The scratch instrument opens just one station. Its mixer must use the same
+// saved gain and resonance compensation that Traveler would use in a full bank.
+const { beginTravelerStationSettings } = load('src/services/travelerStationSettings.ts');
+const known = 'saved-station', fresh = 'new-station-outside-bank';
+saved = JSON.stringify({
+  streams: { [known]: { volume: .4, levelMatchReferenceQ: 73 } },
+  travelerVolumes: { [known]: .6 },
+});
+for (const q of [1, 100]) {
+  engine.setFilterQ(q);
+  beginTravelerStationSettings([fresh, known]);
+  const bankSettings = [fresh, known].map(id => storage.getStreamSettings(id));
+  storage.endTemporaryStreamSettings();
+  for (const [index, id] of [fresh, known].entries()) {
+    beginTravelerStationSettings([id]);
+    const single = storage.getStreamSettings(id);
+    assert.deepEqual(single, bankSettings[index], 'single-station and multi-station settings match');
+    assert.equal(single.levelMatchReferenceQ, id === fresh ? 50.5 : 73, 'reference is independent of the current resonance');
+    assert.equal(single.volume, id === fresh ? 1 : .6, 'remembered Traveler gain takes precedence');
+    storage.endTemporaryStreamSettings();
+  }
+}
+assert.equal(storage.getStreamSettings(fresh), null, 'auditioning an unsaved station does not write mixer settings');
+assert.equal(storage.getStreamSettings(known).volume, .4, 'the normal mixer retains its saved gain');
+console.log('Scratch station parity passed at both resonance limits for saved and new stations.');

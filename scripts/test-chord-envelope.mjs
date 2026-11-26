@@ -7,14 +7,14 @@ import ts from 'typescript';
 import webAudioEngine from 'web-audio-engine';
 
 const url = code => `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`;
-const compile = path => ts.transpileModule(readFileSync(new URL(path, import.meta.url), 'utf8'), {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
-}).outputText;
-const output = url(compile('../src/services/audioOutput.ts'));
-const router = url(compile('../src/services/audioOutputRouter.ts').replace('"./audioOutput"', JSON.stringify(output)));
-const sourceLevelModule = url(compile('../src/services/sourceLeveling.ts'));
-const levelMatchModule = url(compile('../src/services/resonanceLevelMatch.ts'));
-const { AudioEngine } = await import(url(compile('../src/services/AudioEngine.ts').replace('"./audioOutputRouter"', JSON.stringify(router)).replace("'./resonanceLevelMatch'", JSON.stringify(levelMatchModule)).replace("'./sourceLeveling'", JSON.stringify(sourceLevelModule))));
+function compileModule(file) {
+  const { outputText } = ts.transpileModule(readFileSync(file, 'utf8'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
+  });
+  return url(outputText.replace(/from (['"])(\.[^'"]+)\1/g, (_, quote, relative) =>
+    'from ' + JSON.stringify(compileModule(new URL(relative + '.ts', file)))));
+}
+const { AudioEngine } = await import(compileModule(new URL('../src/services/AudioEngine.ts', import.meta.url)));
 
 // Render the real engine's note scheduling against a constant source, isolating
 // the envelope from the unpredictable content of a live environmental stream.
@@ -37,7 +37,7 @@ function fixture(tight, toneMode = 'bands') {
   const channel = { highPassFilter: ctx.createBiquadFilter(), lowPassFilter: ctx.createBiquadFilter(), levelMatchGain, sourceLevelResonanceGain: ctx.createGain(), levelMatchCorrection: 1, streamGain, levelMatch: false, levelMatchReferenceQ: 30, levelMatchPending: false, volume: 1, rawAnalyser: { getFloatFrequencyData: bins => bins.fill(-40) }, analysisBins: new Float32Array(4096), voices: [voice], activeVoices: new Map(), octaveShift: 0, filterQ: 30 };
   const engine = Object.assign(Object.create(AudioEngine.prototype), {
     ctx, channels: new Map([['fixture', channel]]), activeNotes: new Map(),
-    chordPadTight: tight, pitchBendSemitones: 0, toneMode,
+    chordPadTight: tight, pitchBendSemitones: 0, travelerSourceId: null, toneMode,
     harmonicEvidenceAmount: 1, harmonicEvidenceColor: 0, harmonicEvidenceResponse: 0,
     resume: async () => {},
     // Fixed analysis evidence lets this test catch smoothing that overrides attack.
@@ -120,8 +120,7 @@ for (const [tight, source] of [[false, 'chord-pad'], [true, 'keyboard']]) {
 }
 console.log('Chord envelope checks passed: rendered attack/release, repeated hits, harmonic smoothing, keyboard isolation, and live toggle.');
 
-const chords = url(compile('../src/music/chords.ts'));
-const storage = await import(url(compile('../src/services/storage.ts').replace("'../music/chords'", JSON.stringify(chords))));
+const storage = await import(compileModule(new URL('../src/services/storage.ts', import.meta.url)));
 let saved = JSON.stringify({ masterVolume: 0.42, chordBank: [{ root: 4, type: 'min11', inversion: 1 }] });
 const originalStorage = globalThis.localStorage;
 globalThis.localStorage = { getItem: () => saved, setItem: (_key, value) => { saved = value; } };
@@ -143,7 +142,7 @@ try {
   assert.equal(storage.getStreamSettings('fixture').levelMatchReferenceQ, 65);
   assert.equal(storage.getStreamSettings('fixture').volume, 0.7);
   storage.saveStreamSettings('fixture', { ...storage.getStreamSettings('fixture'), volume: 16 });
-  assert.equal(storage.getStreamSettings('fixture').volume, 4, 'old high gains fit the new slider range');
+  assert.equal(storage.getStreamSettings('fixture').volume, storage.MAX_STREAM_VOLUME, 'legacy gains clamp to the mixer range');
   storage.saveStreamSettings('fixture', { ...storage.getStreamSettings('fixture'), volume: 0 });
   assert.equal(storage.getStreamSettings('fixture').volume, 0, 'track gain can still reach silence');
   const partialBank = [null, { root: 9, type: 'min9', inversion: 2 }, null, { root: 4, type: 'min11', inversion: 0 }];
