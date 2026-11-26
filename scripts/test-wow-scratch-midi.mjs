@@ -82,13 +82,18 @@ send(wow, 0xb0, 48, 1, 4381);
 assert.equal(moves.length, 5, 'an orphaned or stale pair must not move the playhead');
 for (const [control, value] of [[20,0], [20,0], [102,127], [102,127], [20,0]]) send(wow, 0xb0, control, value);
 assert.deepEqual(motors, [false, true, false]);
-for (const [control, value] of [[22, 2], [22, 2], [22, 0], [22, 1], [104, 1], [104, 3], [104, 2], [104, 1]]) {
-  send(wow, 0xb0, control, value);
+for (const control of [22, 104]) {
+  const from = cuts.length;
+  for (const stops of [2, 2, 0, 1, 3, 2, 0, 3, 0]) send(wow, 0xb0, control, stops);
+  assert.deepEqual(cuts.slice(from), [true, false, true, false, true, false],
+    'CC ' + control + ': either stop cuts, travel reopens, and crossing directly between stops stays cut');
 }
 // The analog ADC pairs are not a continuous fader value. The calibrated mask wins.
+send(wow, 0xb0, 104, 2);
+const cutEvents = cuts.length;
 for (const n of [17, 49, 18, 50]) send(wow, 0xb0, n, 0);
-send(keyboard, 0xb0, 22, 3);
-assert.deepEqual(cuts, [false, true, false, true], 'left cuts immediately, right and travel are open in either MIDI profile');
+send(keyboard, 0xb0, 22, 0);
+assert.equal(cuts.length, cutEvents, 'raw sensors and other controllers leave the right-stop cut in place');
 send(wow, 0x90, 36, 127);
 send(wow, 0xe0, 0, 127);
 send(wow, 0xb0, 1, 122);
@@ -96,7 +101,7 @@ send(keyboard, 0x90, 48, 100);
 send(keyboard, 0xb0, 74, 40);
 assert.deepEqual(notes, [48]);
 assert.deepEqual(bends, []);
-assert.deepEqual(cc, [[22,3],[74,40]], 'only the WOW is routed away from normal Cicada mappings');
+assert.deepEqual(cc, [[22,0],[74,40]], 'only the WOW is routed away from normal Cicada mappings');
 access.inputs.delete(wow.id);
 access.onstatechange();
 assert.equal(cuts.at(-1), false, 'unplug while cut reopens output');

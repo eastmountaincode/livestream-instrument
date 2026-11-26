@@ -272,11 +272,10 @@ export function attachWowScratchMidi(callbacks: ScratchMidiCallbacks) {
         onMotorChange?.(on);
       }
     } else if (cc === 22 || cc === 104) {
-      // Raw/performance profiles send the same calibrated end-stop bitmask.
-      // This deck cuts at the left stop. Travel and the right stop both sound.
-      const left = (value & 1) !== 0;
-      if (cut !== left) {
-        cut = left;
+      // The low two bits report the calibrated left and right stops.
+      const atStop = (value & 3) !== 0;
+      if (cut !== atStop) {
+        cut = atStop;
         onCutChange?.(cut);
       }
     } else if (cc === 16) {

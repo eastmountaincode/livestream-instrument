@@ -2,6 +2,8 @@ import { normalizeGlobalFilters, type GlobalFilters } from './globalFilters';
 import { DEFAULT_CHORD_VELOCITY, normalizeChordSpec, type ChordSpec, type ChordBank } from '../music/chords';
 
 const STORAGE_KEY = 'resonator-state';
+const SCRATCH_OUTPUT_KEY = 'cicada-scratch-output';
+export const MAX_SCRATCH_OUTPUT = 32;
 export const MAX_STREAM_VOLUME = 8;
 const DEFAULT_MASTER_VOLUME = 1;
 const DEFAULT_KEYBOARD_VOLUME = 1;
@@ -272,6 +274,7 @@ export function getSavedState(): SavedState | null {
 export function clearSavedState(): void {
   try {
     localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(SCRATCH_OUTPUT_KEY);
   } catch { /* storage unavailable */ }
 }
 
@@ -327,6 +330,24 @@ export function saveMasterVolume(masterVolume: number): void {
 
 export function getMasterVolume(): number {
   return getCurrent().masterVolume;
+}
+
+export function getScratchOutput(): number {
+  try {
+    const stored = localStorage.getItem(SCRATCH_OUTPUT_KEY);
+    if (stored !== null) {
+      const gain: unknown = JSON.parse(stored);
+      if (typeof gain === 'number' && Number.isFinite(gain)) return Math.max(0, Math.min(MAX_SCRATCH_OUTPUT, gain));
+    }
+  } catch { /* Use the mixer's level when the preference is unavailable. */ }
+  const master = load()?.masterVolume;
+  return typeof master === 'number' && Number.isFinite(master) ? Math.max(0, Math.min(MAX_SCRATCH_OUTPUT, master)) : 2;
+}
+
+export function saveScratchOutput(gain: number): void {
+  try {
+    localStorage.setItem(SCRATCH_OUTPUT_KEY, String(gain));
+  } catch { /* Output still works when storage is unavailable. */ }
 }
 
 export function getGlobalFilters(): GlobalFilters {

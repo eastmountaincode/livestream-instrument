@@ -6,7 +6,7 @@ import { audioEngine } from '../services/AudioEngine';
 import { CHORD_PAD_SOURCE, playChordPadNotes } from '../services/chordPadVoice';
 import { createLiveScratch, type LiveScratch, type ScratchState } from '../services/liveScratch';
 import { midiService } from '../services/MidiService';
-import { endTemporaryStreamSettings, getChordPadState, getChordPadTight, getChordPadVolume, getGlobalFilterQ, getGlobalFilters, getHarmonicEvidenceSettings, getMasterVolume, getTravelerOctave } from '../services/storage';
+import { endTemporaryStreamSettings, getChordPadState, getChordPadTight, getChordPadVolume, getGlobalFilterQ, getGlobalFilters, getHarmonicEvidenceSettings, getMasterVolume, getScratchOutput, getTravelerOctave, MAX_SCRATCH_OUTPUT, saveScratchOutput } from '../services/storage';
 import { fetchAcceptedLiveSources, type LiveSource } from '../services/streams';
 import { beginTravelerStationSettings } from '../services/travelerStationSettings';
 import { attachWowScratchMidi } from '../services/wowScratchMidi';
@@ -41,7 +41,7 @@ export default function ScratchInstrument() {
   const [chord, setChord] = useState(initialChord.type);
   const inversion = initialChord.inversion;
   const [resonance, setResonance] = useState(getGlobalFilterQ);
-  const [volume, setVolume] = useState(getMasterVolume);
+  const [volume, setVolume] = useState(getScratchOutput);
   const [midi, setMidi] = useState<'off' | 'requesting' | 'on' | 'denied'>('off');
   const [device, setDevice] = useState<string | null>(null);
   const [monitor] = useState(createWowMidiMonitor);
@@ -87,6 +87,7 @@ export default function ScratchInstrument() {
       audioEngine.allNotesOff(CHORD_PAD_SOURCE);
       detach.current?.();
       session.current.dispose();
+      audioEngine.setMasterVolume(getMasterVolume());
     }
     session.current = null;
     detach.current = null;
@@ -253,6 +254,14 @@ export default function ScratchInstrument() {
     pauseButton.current?.focus({ preventScroll: true });
   }
 
+  // Leave more slider travel for matching everyday levels; the upper half boosts quiet stations.
+  function changeOutput(position: number) {
+    const gain = MAX_SCRATCH_OUTPUT * (position / 100) ** 2;
+    setVolume(gain);
+    saveScratchOutput(gain);
+  }
+
+  const outputLabel = `${Math.round(volume * 100)}%`;
   const history = !!state && state.liveSeconds > state.oldestSeconds;
   const midiSupported = typeof navigator.requestMIDIAccess === 'function';
   return (
@@ -298,7 +307,12 @@ export default function ScratchInstrument() {
             <label className="scratch-field"><span>Root</span><UiSelect value={root} onChange={e => setRoot(Number(e.target.value))}>{NOTE_NAMES.map((n, i) => <option key={n} value={i}>{n}</option>)}</UiSelect></label>
             <label className="scratch-field"><span>Chord</span><UiSelect value={chord} onChange={e => setChord(e.target.value)}>{Object.entries(CHORD_TYPES).map(([key, c]) => <option key={key} value={key}>{c.label}</option>)}</UiSelect></label>
             <label className="scratch-field"><span>Resonance <output>{Math.round(resonance)}</output></span><input type="range" aria-label="Resonance" min="1" max="100" value={resonance} onChange={e => setResonance(Number(e.target.value))} /></label>
-            <label className="scratch-field"><span>Output <output>{Math.round(volume * 100)}%</output></span><input type="range" aria-label="Output volume" min="0" max="8" step="0.01" value={volume} onChange={e => setVolume(Number(e.target.value))} /></label>
+            <label className="scratch-field">
+              <span>Output <output>{outputLabel}</output></span>
+              <input type="range" aria-label="Output volume" aria-valuetext={outputLabel}
+                min="0" max="100" step="0.1" value={100 * Math.sqrt(volume / MAX_SCRATCH_OUTPUT)}
+                onChange={e => changeOutput(e.target.valueAsNumber)} />
+            </label>
           </div>
           {midi === 'on' && device && <ScratchMidiMonitor monitor={monitor} />}
         </div>
