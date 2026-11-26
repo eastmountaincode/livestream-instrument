@@ -1,0 +1,15 @@
+.scratch-wow-input { border-top: 1px solid var(--ui-ink); padding-top: .75rem; margin-top: .75rem; }
+.scratch-midi-facts { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: .5rem .75rem; margin-block: .5rem; }
+.scratch-midi-facts dt { font-size: 10px; }
+.scratch-midi-facts dd { margin: 0; font-size: 13px; font-variant-numeric: tabular-nums; }
+.scratch-wow-input summary { padding-block: .25rem; width: fit-content; font-weight: 600; font-size: 11px; }
+.scratch-midi-log-tools, .scratch-midi-log-tools label { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+.scratch-midi-log-tools { margin-block: .75rem .5rem; font-size: 11px; }
+.scratch-midi-log { max-height: 15em; max-width: 100%; overflow: auto; border: 1px solid var(--ui-ink); user-select: text; }
+.scratch-midi-log table { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 11px; font-variant-numeric: tabular-nums; }
+.scratch-midi-log :is(th, td) { padding: 3px 6px; text-align: left; vertical-align: top; }
+.scratch-midi-log th { position: sticky; top: 0; background: var(--ui-paper); border-bottom: 1px solid var(--ui-ink); }
+.scratch-midi-log td:last-child { white-space: nowrap; font-family: ui-monospace, monospace; }
+@media (max-width: 600px) {
+  .scratch-midi-facts { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}

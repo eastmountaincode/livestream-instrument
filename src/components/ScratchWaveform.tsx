@@ -16,6 +16,8 @@ export function ScratchWaveform({ state, controller, onGesture }: Props) {
   const offset = `${behind.toFixed(1)} s behind live`;
   let position = offset;
   if (state?.followingLive) position = 'Live stream';
+  if (state?.rateLimit === 'live') position = 'Pitch limited at live edge';
+  else if (state?.rateLimit === 'oldest') position = 'At start of buffer';
   else if (state && !state.playing && !state.scrubbing) position = `Paused, ${offset}`;
 
   function grab(event: PointerEvent<HTMLDivElement>) {
@@ -73,7 +75,10 @@ export function ScratchWaveform({ state, controller, onGesture }: Props) {
   }
   return (
     <section className="scratch-history" aria-label="Scratch playback">
-      <div className="scratch-readout"><h2>Waveform</h2><span>{history ? position : '—'}</span></div>
+      <div className="scratch-readout">
+        <h2>Waveform</h2>
+        {history && state && (!state.followingLive || state.rateLimit) && <span>{position}</span>}
+      </div>
       <div className="scratch-wave" role="slider" tabIndex={history ? 0 : -1} aria-label="Waveform" aria-disabled={!history}
         aria-valuemin={0} aria-valuemax={Math.max(1, span)} aria-valuenow={Math.max(0, span - behind)}
         aria-valuetext={history ? position : 'No audio yet'} aria-describedby="scratch-gesture"
@@ -85,7 +90,7 @@ export function ScratchWaveform({ state, controller, onGesture }: Props) {
         {history && <span className="scratch-head" style={{ left: `clamp(0px, ${cursor * 100}%, calc(100% - 2px))` }} />}
       </div>
       <div className="scratch-scale" aria-hidden="true"><span>{history ? `−${span.toFixed(0)} s` : '0 s'}</span><span>Live</span></div>
-      <p className="scratch-hint" id="scratch-gesture">Drag to scratch the last minute, or use the arrow keys to seek. The stream keeps recording while you scratch or pause.</p>
+      <span className="sr-only" id="scratch-gesture">Use the arrow keys to seek. Home moves to the start. End returns to live.</span>
     </section>
   );
 }

@@ -1,7 +1,9 @@
 import { midiService } from './MidiService';
 
 interface ScratchMidiCallbacks {
-  onMove: (deltaSeconds: number, elapsedSeconds: number) => void;
+  onMove: (deltaSeconds: number, elapsedSeconds: number, velocity: number) => void;
+  onPitchChange?: (rate: number) => void;
+  onMessage?: (data: Uint8Array, time: number) => void;
   onDeviceChange: (name: string | null) => void;
   onMotorChange?: (on: boolean) => void;
   onCutChange?: (cut: boolean) => void;
@@ -19,22 +21,111 @@ function isWow(input: { name?: string | null; manufacturer?: string | null }) {
     || /^headache\s*sound$/i.test(input.manufacturer ?? '');
 }
 
-// The firmware samples every 4 ms. USB can deliver several angle pairs with
-// identical timestamps. Judge the motor over multiple samples, not one packet.
+// The factory control sends its full-resolution pitch as CC19/51 in both
+// profiles. The performance pitch-bend message mirrors that same control.
+function pitchRate(value: number) {
+  const center = 8192;
+  const deadband = 48; // Same center detent as the firmware pitch-bend output.
+  if (value < center - deadband) return 0.5 + 0.5 * value / (center - deadband);
+  if (value > center + deadband) return 1 + 0.5 * (value - center - deadband) / (16383 - center - deadband);
+  return 1;
+}
+
+// Recover the encoder sampling period separately from USB delivery. A group
+// of equal Web MIDI timestamps still represents successive physical samples.
+function measurePlatterMotion() {
+  let period = 0.004;
+  let windowSeconds = 0;
+  let count = 0;
+  let velocity = 0;
+  let time = 0;
+  let position = 0;
+  const groups: { time: number; position: number }[] = [];
+
+  function restartSlope() {
+    groups.length = 0;
+    time = position = 0;
+    groups.push({ time, position });
+  }
+
+  function reset() {
+    period = 0.004;
+    windowSeconds = count = velocity = 0;
+    restartSlope();
+  }
+
+  function sample(delta: number, elapsed: number) {
+    if (elapsed > 0.072) reset();
+    else {
+      windowSeconds += elapsed;
+      count++;
+      if (count >= 8 && windowSeconds >= 0.024) {
+        const measured = Math.max(0.003, Math.min(0.05, windowSeconds / count));
+        period += 0.5 * (measured - period);
+        windowSeconds = count = 0;
+      }
+    }
+    // An isolated/sparse report really can span a long interval. In the
+    // dense stream, use the recovered device clock even on a 0 ms USB gap.
+    const interval = elapsed > Math.max(0.030, period * 5) ? elapsed : period;
+    const reversing = !velocity || Math.sign(velocity) !== Math.sign(delta);
+    if (reversing) restartSlope();
+    time += elapsed;
+    position += delta;
+    const last = groups[groups.length - 1];
+    if (last.time === time) last.position = position;
+    else groups.push({ time, position });
+
+    // A timestamp can cover a whole USB burst. Its final encoder position
+    // only becomes known when the next distinct timestamp starts.
+    const end = groups[groups.length - 2];
+    let speed = delta / interval;
+    let timed = false;
+    if (end) {
+      while (groups.length > 3 && end.time - groups[1].time >= 0.032) groups.shift();
+      const span = end.time - groups[0].time;
+      if (span >= 0.012) {
+        speed = (end.position - groups[0].position) / span;
+        timed = true;
+        // A short second slope detects deliberate accelerations while the
+        // longer baseline averages USB jitter and encoder quantization.
+        let i = groups.length - 3;
+        while (i > 0 && end.time - groups[i].time < 0.010) i--;
+        const shortSpan = end.time - groups[i].time;
+        if (shortSpan >= 0.008) {
+          const fast = (end.position - groups[i].position) / shortSpan;
+          const departure = fast - speed;
+          if (Math.abs(departure) > Math.abs(speed) * 0.24 && (delta / interval - speed) * departure > 0) speed = fast;
+        }
+      }
+    }
+    if (reversing) velocity = speed;
+    else velocity += (1 - Math.exp(-interval / 0.005)) * (speed - velocity);
+    return { velocity, interval, timed };
+  }
+
+  return { sample, reset };
+}
+
+// Distinguish the freely spinning motor from a hand-driven gesture. Playback
+// runs on the audio clock at the knob's continuous speed while the motor is
+// free; manual movement uses measured angle and speed, including reversals.
 function trackMotor({ onMove, onSteadyForward, onPlatterHold }: ScratchMidiCallbacks) {
   let mode: 'unknown' | 'steady' | 'manual' = 'unknown';
   let distance = 0;
-  let windowStart: number | undefined;
+  let duration = 0;
   let samples = 0;
   let regularCadence = false;
   let lastMovement = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const windowMs = 40;
-  const holdMs = 72;
+  let expected = 1;
+  let measured = 1;
+  let settlingFrom = 1;
+  let pitchChangedAt = -Infinity;
+  const holdMs = 48;
 
   function clearWindow() {
-    distance = samples = 0;
-    windowStart = undefined;
+    distance = duration = samples = 0;
   }
 
   function reset() {
@@ -42,7 +133,18 @@ function trackMotor({ onMove, onSteadyForward, onPlatterHold }: ScratchMidiCallb
     timer = undefined;
     mode = 'unknown';
     regularCadence = false;
+    pitchChangedAt = -Infinity;
     clearWindow();
+  }
+
+  function setPitch(rate: number, time: number) {
+    if (rate !== expected) {
+      // Allow the actual motor time to accelerate/decelerate after a knob
+      // change. A backward movement always interrupts this allowance.
+      settlingFrom = measured;
+      pitchChangedAt = mode === 'steady' ? time : -Infinity;
+      expected = rate;
+    }
   }
 
   function hold() {
@@ -55,41 +157,40 @@ function trackMotor({ onMove, onSteadyForward, onPlatterHold }: ScratchMidiCallb
     if (mode !== 'steady' || !regularCadence) return;
     const quiet = performance.now() - lastMovement;
     if (quiet < holdMs) timer = setTimeout(checkHold, holdMs - quiet);
-    // A suspended/backgrounded page can resume with old MIDI in its queue.
-    // A fresh encoder report will re-establish timing in that case.
     else if (quiet < 2 * holdMs) hold();
   }
 
-  function move(delta: number, elapsed: number, time: number, confirmedMotor: boolean) {
-    if (!onSteadyForward) { onMove(delta, elapsed); return; }
+  function move(delta: number, elapsed: number, velocity: number, interval: number, timed: boolean, time: number, confirmedMotor: boolean) {
+    if (!onSteadyForward) { onMove(delta, elapsed, velocity); return; }
     lastMovement = performance.now();
     if (delta < 0) {
-      if (mode === 'unknown' && windowStart !== undefined) {
-        onMove(distance, Math.max(0, (time - windowStart) / 1000 - elapsed));
-      }
+      if (mode === 'unknown' && distance) onMove(distance, duration, distance / duration);
       reset();
       mode = 'manual';
-      onMove(delta, elapsed);
+      onMove(delta, elapsed, velocity);
       return;
     }
 
-    windowStart ??= time - elapsed * 1000;
     distance += delta;
+    duration += interval;
     samples++;
-    const span = time - windowStart;
-    if (mode === 'manual') onMove(delta, elapsed);
-    if (span < windowMs) return;
-    regularCadence = samples >= 3 && span <= 100;
-    const speed = distance / (span / 1000);
-    const tolerance = mode === 'steady' ? 0.23 : 0.16;
-    if (Math.abs(speed - 1) <= tolerance) {
+    if (mode === 'manual') onMove(delta, elapsed, velocity);
+    const settling = time - pitchChangedAt < 350 ? settlingFrom : expected;
+    const speed = timed ? velocity : distance / duration;
+    // A distinct push or brake can take over in two physical samples. Use a
+    // longer window for small deviations so ordinary motor wobble stays clean.
+    const clearGesture = speed < Math.min(expected, settling) * 0.65 || speed > Math.max(expected, settling) * 1.4;
+    if (duration < 0.024 && !(clearGesture && timed && samples >= 2 && duration >= 0.008)) return;
+    regularCadence = samples >= 3 && duration <= 0.1;
+    measured = speed;
+    const tolerance = expected * (mode === 'steady' ? 0.11 : 0.09);
+    if (measured >= Math.min(expected, settling) - tolerance && measured <= Math.max(expected, settling) + tolerance) {
       if (mode !== 'steady') onSteadyForward();
       mode = 'steady';
       if (confirmedMotor && onPlatterHold && regularCadence && timer === undefined) timer = setTimeout(checkHold, holdMs);
     } else {
-      // 1x playback already covered the preceding window in steady mode.
-      if (mode === 'unknown') onMove(distance, span / 1000);
-      else if (mode === 'steady') onMove(delta, elapsed);
+      if (mode === 'unknown') onMove(distance, duration, measured);
+      else if (mode === 'steady') onMove(delta, elapsed, velocity);
       mode = 'manual';
     }
     clearWindow();
@@ -97,22 +198,26 @@ function trackMotor({ onMove, onSteadyForward, onPlatterHold }: ScratchMidiCallb
 
   function still(timeSinceMovement: number) {
     if (mode === 'steady' && timeSinceMovement >= holdMs) hold();
-    else if (mode === 'unknown' && windowStart !== undefined && timeSinceMovement >= holdMs) {
-      onMove(distance, windowMs / 1000);
+    else if (mode === 'unknown' && distance && timeSinceMovement >= holdMs) {
+      onMove(distance, duration, distance / duration);
       reset();
       mode = 'manual';
     }
   }
-  return { move, still, reset };
+  return { move, still, reset, setPitch };
 }
 
 /** Install only on the scratch route. The caller requests MIDI access with midiService.init(). */
 export function attachWowScratchMidi(callbacks: ScratchMidiCallbacks) {
-  const { onDeviceChange, onMotorChange, onMove, onCutChange } = callbacks;
+  const { onDeviceChange, onMotorChange, onMove, onCutChange, onPitchChange, onMessage } = callbacks;
   const motion = trackMotor(callbacks);
+  const measurement = measurePlatterMotion();
   let inputId: string | null | undefined;
   let high: number | undefined;
   let highAt = 0;
+  let pitchHigh: number | undefined;
+  let pitchHighAt = 0;
+  let lastPitch: number | undefined;
   let previous: number | undefined;
   let movedAt = 0;
   let seenAt = 0;
@@ -122,6 +227,9 @@ export function attachWowScratchMidi(callbacks: ScratchMidiCallbacks) {
 
   function clearController() {
     motion.reset();
+    measurement.reset();
+    motion.setPitch(1, 0);
+    lastPitch = pitchHigh = undefined;
     if (cut) onCutChange?.(false);
     previous = high = motor = cut = undefined;
   }
@@ -139,10 +247,22 @@ export function attachWowScratchMidi(callbacks: ScratchMidiCallbacks) {
   const release = midiService.captureInput((input, event) => {
     if (input.id !== inputId) return isWow(input);
     const data = event.data;
+    if (data) onMessage?.(data, event.timeStamp);
     // Keep this controller's CC1, pitch bend and buttons out of the main synth.
     if (!data || data.length !== 3 || data[0] !== 0xb0) return true;
     const cc = data[1], value = data[2], now = event.timeStamp;
-    if (cc === 20 || cc === 102) {
+    if (cc === 19) {
+      pitchHigh = value;
+      pitchHighAt = now;
+    } else if (cc === 51 && pitchHigh !== undefined) {
+      const rate = pitchRate((pitchHigh << 7) | value);
+      pitchHigh = undefined;
+      if (now >= pitchHighAt && now - pitchHighAt <= 100 && rate !== lastPitch) {
+        lastPitch = rate;
+        motion.setPitch(rate, now);
+        onPitchChange?.(rate);
+      }
+    } else if (cc === 20 || cc === 102) {
       const on = value > 0;
       if (on !== motor) {
         // A subscriber can receive hundreds of angle changes before its first
@@ -170,6 +290,7 @@ export function attachWowScratchMidi(callbacks: ScratchMidiCallbacks) {
         previous = ticks;
         seenAt = movedAt = lastTickChange = now;
         motion.reset();
+        measurement.reset();
         return true;
       }
       seenAt = now;
@@ -182,13 +303,15 @@ export function attachWowScratchMidi(callbacks: ScratchMidiCallbacks) {
         previous = ticks;
         movedAt = lastTickChange = now;
         const seconds = delta * secondsPerTurn / ticksPerTurn;
-        if (motor !== false) motion.move(seconds, elapsed, now, motor === true);
-        else onMove(seconds, elapsed);
+        const { velocity, interval, timed } = measurement.sample(seconds, elapsed);
+        if (motor !== false) motion.move(seconds, elapsed, velocity, interval, timed, now, motor === true);
+        else onMove(seconds, elapsed, velocity);
       } else if (Math.abs(delta) === halfTurn) {
         // At exactly half a revolution the sign is ambiguous. Reacquire position.
         previous = ticks;
         movedAt = lastTickChange = now;
         motion.reset();
+        measurement.reset();
       } else {
         if (motor) motion.still(now - lastTickChange);
         if (delta === 0) movedAt = now;

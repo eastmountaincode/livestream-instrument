@@ -182,4 +182,83 @@ for (let i = 0; i < 40; i++) motorPacket(36, 4);
 unbindMotor();
 advance(100);
 assert.equal(holds.length, 1, 'leaving the page clears its hold timer');
-console.log('WOW scratch MIDI: calibrated cuts, clean motor playback, platter holds, gestures, hotplug and isolation passed.');
+// Both firmware profiles send an authoritative 14-bit CC19/51 pair. Bend
+// is optional and arrives first in performance mode; it must not double-apply.
+const rates = [], velocities = [], messages = [];
+const stopPitchTest = attachWowScratchMidi({
+  onDeviceChange() {},
+  onPitchChange(rate) { rates.push(rate); },
+  onMove(delta, elapsed, velocity) { velocities.push({ delta, elapsed, velocity }); },
+  onSteadyForward() {},
+  onMessage(data, time) { messages.push([Array.from(data), time]); },
+});
+function pitch(value) {
+  send(wow, 0xb0, 19, value >> 7, wallTime); send(wow, 0xb0, 51, value & 127, wallTime);
+}
+send(wow, 0xb0, 51, 127, wallTime);
+send(wow, 0xe0, 0, 64, wallTime);
+assert.equal(rates.length, 0, 'orphan low and coarse/duplicate bend cannot apply pitch');
+pitch(0);
+pitch(4096);
+pitch(8192 - 48); pitch(8192); pitch(8192 + 48);
+pitch(12288);
+pitch(16383);
+assert.equal(rates.length, 5, 'neutral detent and repeated values are deduplicated');
+for (const [i, expected] of [0.5, 0.75, 1, 1.25, 1.5].entries()) assert.ok(Math.abs(expected - rates[i]) < 0.002);
+pitch(13834); const fine1 = rates.at(-1);
+pitch(13838); const fine2 = rates.at(-1);
+assert.ok(fine2 - fine1 > 0 && fine2 - fine1 < 0.001, 'the whole knob has continuous fine control');
+send(wow, 0xb0, 19, 0, wallTime);
+send(wow, 0xb0, 51, 0, wallTime + 103);
+assert.equal(rates.at(-1), fine2, 'stale pitch pair discarded');
+send(wow, 0x90, 40, 127, wallTime);
+send(wow, 0xe0, 127, 100, wallTime);
+send(wow, 0xf8, 0, 0, wallTime);
+const midiSize = messages.length;
+send(keyboard, 0x90, 48, 110, wallTime);
+assert.equal(messages.length, midiSize, 'monitor only observes selected WOW');
+assert.deepEqual(messages.slice(-3).map(([data])=>data[0]), [0x90,0xe0,0xf8], 'monitor sees all statuses before routing');
+
+ticks(raw, wallTime);
+send(wow, 0xb0, 102, 127, wallTime);
+for (const value of [0, 2000, 4096, 6000, 8192, 10000, 12288, 14500, 16383]) {
+  pitch(value);
+  const ticksPerSample = rates.at(-1) * 16384 * .004 / 1.8;
+  let cumulative = 0;
+  for (let i = 1; i <= 80; i++) {
+    const target = Math.round(i * ticksPerSample);
+    motorPacket(target - cumulative, i % 4 === 1 ? 16 : 0);
+    cumulative = target;
+  }
+}
+assert.equal(velocities.length, 0, 'free motor stays on continuous playback across the entire pitch range, including USB batches');
+
+send(wow, 0xb0, 20, 0);
+for (let i = 0; i < 80; i++) motorPacket(42, i % 4 === 0 ? 16 : 0);
+const expectedVelocity = 42 * 1.8 / 16384 / .004;
+assert.ok(velocities.slice(-32).every(v => Math.abs(v.velocity - expectedVelocity) < 0.02),
+  'same-timestamp USB bursts carry stable measured velocity for a hand turn');
+const distance = velocities.reduce((sum, v) => sum + v.delta, 0);
+assert.ok(Math.abs(distance - 80 * 42 * 1.8 / 16384) < 1e-7, 'no displacement is lost during bursts');
+motorPacket(-42, 4);
+assert.ok(velocities.at(-1).velocity < 0 && velocities.at(-1).delta < 0, 'reversal changes velocity on its first packet');
+// Browser-delivery spacing can vary while the hand travels at a constant
+// physical rate. Some consecutive samples are delivered with one timestamp.
+const clockPattern = [8.2, 7.4, 9.3, 7.1, 8.6, 7.8];
+let encoder = raw;
+const beforeClock = velocities.length;
+for (let pair = 0; pair < 132; pair++) {
+  const dt = clockPattern[pair % clockPattern.length];
+  for (let i = 0; i < 2; i++) {
+    encoder += 0.8 * dt / 2 * 16384 / 1800;
+    const value = Math.round(encoder / 4) * 4;
+    const ms = pair % 3 === 0 ? (i === 0 ? dt : 0) : dt / 2;
+    motorPacket(raw - ((value % 16384 + 16384) % 16384), ms);
+  }
+}
+const speeds = velocities.slice(beforeClock + 32).map(m => m.velocity).sort((a,b) => a-b);
+assert.ok(speeds[Math.floor(speeds.length * .95)] - speeds[Math.floor(speeds.length * .05)] < .04,
+  'timed angle slope smooths encoder quantization and grouped, irregular USB intervals');
+assert.ok(Math.abs(speeds[Math.floor(speeds.length / 2)] + .8) < .015);
+stopPitchTest();
+console.log('WOW scratch MIDI: continuous pitch, encoder clock, monitor, cuts, motor, holds, hotplug and isolation passed.');

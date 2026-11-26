@@ -1,5 +1,5 @@
 import type {
-  ButtonHTMLAttributes,
+  ComponentPropsWithRef,
   HTMLAttributes,
   ReactNode,
   SelectHTMLAttributes,
@@ -50,7 +50,7 @@ export function Panel({ title, label, open, onToggle, children, meta, className,
   );
 }
 
-export function UiButton({ className, type, ...props }: ButtonHTMLAttributes<HTMLButtonElement>) {
+export function UiButton({ className, type, ...props }: ComponentPropsWithRef<'button'>) {
   return (
     <button
       type={type ?? 'button'}

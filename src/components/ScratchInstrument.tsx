@@ -10,6 +10,10 @@ import { endTemporaryStreamSettings, getChordPadState, getChordPadTight, getChor
 import { fetchAcceptedLiveSources, type LiveSource } from '../services/streams';
 import { beginTravelerStationSettings } from '../services/travelerStationSettings';
 import { attachWowScratchMidi } from '../services/wowScratchMidi';
+import { createWowMidiMonitor } from '../services/wowMidiMonitor';
+import { LoadingSpinner } from './LoadingSpinner';
+import { UiButton, UiSelect } from './ui';
+import { ScratchMidiMonitor } from './ScratchMidiMonitor';
 import { ScratchWaveform } from './ScratchWaveform';
 
 // Some browsers grant playback per media element and only during a user gesture.
@@ -20,12 +24,6 @@ function prepareStationAudio() {
   audio.pause();
   return audio;
 }
-const phaseText = {
-  idle: 'Ready', resolving: 'Opening stream…', opening: 'Opening stream…', buffering: 'Buffering…',
-  playing: 'Receiving audio', stalled: 'Stream stalled', reconnecting: 'Reconnecting…',
-  blocked: 'Playback blocked', failed: 'Stream unavailable',
-};
-
 export default function ScratchInstrument() {
   const [stations, setStations] = useState<LiveSource[]>([]);
   const [stationId, setStationId] = useState('');
@@ -46,7 +44,8 @@ export default function ScratchInstrument() {
   const [volume, setVolume] = useState(getMasterVolume);
   const [midi, setMidi] = useState<'off' | 'requesting' | 'on' | 'denied'>('off');
   const [device, setDevice] = useState<string | null>(null);
-  const [faderCut, setFaderCut] = useState<boolean | null>(null);
+  const [monitor] = useState(createWowMidiMonitor);
+  const physicalRate = useRef(1);
   const physicalCut = useRef<boolean | null>(null);
   const session = useRef<LiveScratch | null>(null);
   const pauseButton = useRef<HTMLButtonElement>(null);
@@ -143,7 +142,8 @@ export default function ScratchInstrument() {
     audio?.setRecording(false);
     dragging.current = false;
     audio?.reset();
-    audio?.goLive();
+    audio?.setPlaying(true);
+    audio?.setPlaybackRate(midiEnabled.current ? physicalRate.current : 1);
     beginTravelerStationSettings([station.id]);
     audioEngine.setTravelerSource(station.id);
     void connect(station, { audioElement: primedAudio.current ?? undefined, useProxyFallback: station.url?.startsWith('http:') });
@@ -184,10 +184,15 @@ export default function ScratchInstrument() {
       return true;
     }
     const release = attachWowScratchMidi({
+      onMessage(data, time) {
+        if (midiEnabled.current) monitor.ingest(data, time);
+      },
       onDeviceChange(name) {
+        monitor.reset();
+        physicalRate.current = 1;
+        session.current?.setPlaybackRate(1);
         setDevice(name);
         physicalCut.current = null;
-        setFaderCut(null);
         session.current?.setCut(false);
         if (platterActive.current) {
           platterActive.current = false;
@@ -196,11 +201,14 @@ export default function ScratchInstrument() {
       },
       onCutChange(cut) {
         physicalCut.current = cut;
-        setFaderCut(cut);
         if (midiEnabled.current) session.current?.setCut(cut);
       },
-      onMove(delta, elapsed) {
-        if (claimPlatter()) session.current?.scrubBy(delta, elapsed);
+      onPitchChange(rate) {
+        physicalRate.current = rate;
+        if (midiEnabled.current) session.current?.setPlaybackRate(rate);
+      },
+      onMove(delta, elapsed, velocity) {
+        if (claimPlatter()) session.current?.movePlatter(delta, velocity, elapsed);
       },
       onSteadyForward() {
         if (!platterActive.current || !midiEnabled.current || dragging.current) return;
@@ -210,11 +218,13 @@ export default function ScratchInstrument() {
       onPlatterHold() { claimPlatter(); },
     });
     return () => { midiEnabled.current = false; release(); };
-  }, []);
+  }, [monitor]);
 
   async function toggleMidi() {
     if (midi === 'on') {
       midiEnabled.current = false;
+      monitor.reset();
+      session.current?.setPlaybackRate(1);
       session.current?.setCut(false);
       if (platterActive.current) session.current?.setPlaying(playBeforePlatter.current);
       platterActive.current = false;
@@ -224,6 +234,7 @@ export default function ScratchInstrument() {
     setMidi('requesting');
     const allowed = await midiService.init();
     midiEnabled.current = allowed;
+    session.current?.setPlaybackRate(allowed ? physicalRate.current : 1);
     session.current?.setCut(allowed && physicalCut.current === true);
     setMidi(allowed ? 'on' : 'denied');
   }
@@ -245,47 +256,51 @@ export default function ScratchInstrument() {
   const history = !!state && state.liveSeconds > state.oldestSeconds;
   const midiSupported = typeof navigator.requestMIDIAccess === 'function';
   return (
-    <main className="scratch-page">
-      <header className="scratch-header"><a href="/" className="brand-title" aria-label="Cicada instrument">Cicada</a><h1>Scratch</h1></header>
-      <div className="scratch-instrument">
-        <div className="scratch-source">
-          <label className="scratch-field"><span>Locus Sonus station</span>
-            <select aria-label="Station" value={stationId} disabled={!stations.length || starting} onChange={e => {
-              if (running) primedAudio.current = prepareStationAudio();
-              setStationId(e.target.value);
-            }}>
-              {!stations.length && <option value="">{catalogError ? 'Unavailable' : 'Loading stations…'}</option>}
-              {stations.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
-          </label>
-          {!running && <button type="button" className="scratch-primary" disabled={!station || starting} onClick={start}>{starting ? 'Starting…' : 'Start audio'}</button>}
-          {running && <span className="scratch-status" role="status">{phaseText[phase]}</span>}
-          {running && phase === 'blocked' && <button type="button" onClick={() => resumePlayback(stationId)}>Resume stream</button>}
-          {running && (phase === 'failed' || phase === 'stalled') && station &&
-            <button type="button" onClick={() => void connect(station, { reconnect: true, audioElement: prepareStationAudio(), useProxyFallback: station.url?.startsWith('http:') })}>Retry station</button>}
-        </div>
-        {catalogError && <p role="alert">{catalogError} <button type="button" onClick={() => { setCatalogError(''); setCatalogAttempt(n => n + 1); }}>Retry</button></p>}
-        {audioError && <p role="alert">{audioError}</p>}
-        <ScratchWaveform key={stationId} state={state} controller={getController} onGesture={(active, playing) => { dragging.current = active; platterActive.current = false; transportPlaying.current = playing; }} />
-        <div className="scratch-transport">
-          <div className="scratch-buttons">
-            {history && <>
-              <button type="button" ref={pauseButton} onClick={togglePlaybackHere} aria-describedby="scratch-gesture">{state.playing ? 'Pause here' : 'Resume from here'}</button>
-              {!state.followingLive && <button type="button" onClick={returnToStream}>Return to live stream</button>}
-            </>}
+    <main className="instrument-ui min-h-screen bg-ground text-copy">
+      <div className="border-b border-ink bg-ground">
+        <header className="mx-auto flex max-w-[1120px] items-baseline gap-3 px-4 py-2 md:py-3">
+          <a href="/" className="brand-title text-2xl md:text-5xl" aria-label="Cicada instrument">Cicada</a>
+          <h1 className="text-sm font-semibold">Scratch</h1>
+        </header>
+      </div>
+      <div className="mx-auto max-w-[1120px] px-4 pt-3 pb-4">
+        <div className="scratch-instrument border border-ink bg-paper p-3">
+          <div className="scratch-source">
+            <label className="scratch-field"><span>Locus Sonus station</span>
+              <UiSelect aria-label="Station" value={stationId} disabled={!stations.length || starting} onChange={e => {
+                if (running) primedAudio.current = prepareStationAudio();
+                setStationId(e.target.value);
+              }}>
+                {!stations.length && <option value="">{catalogError ? 'Unavailable' : 'Loading stations…'}</option>}
+                {stations.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </UiSelect>
+            </label>
+            {!running && <UiButton disabled={!station || starting} onClick={start}>{starting ? 'Starting…' : 'Start audio'}</UiButton>}
+            {running && ['resolving', 'opening', 'buffering', 'reconnecting'].includes(phase) && <LoadingSpinner label="Connecting to station" />}
+            {running && phase === 'blocked' && <UiButton onClick={() => resumePlayback(stationId)}>Resume stream</UiButton>}
+            {running && (phase === 'failed' || phase === 'stalled') && station &&
+              <UiButton onClick={() => void connect(station, { reconnect: true, audioElement: prepareStationAudio(), useProxyFallback: station.url?.startsWith('http:') })}>Retry station</UiButton>}
+            <div className="scratch-midi">
+              {midiSupported && <UiButton disabled={midi === 'requesting'} onClick={toggleMidi}>{midi === 'on' ? 'Disconnect WOW' : midi === 'requesting' ? 'Connecting…' : 'Connect WOW'}</UiButton>}
+              <span role="status">{!midiSupported ? 'Web MIDI unavailable in this browser' : midi === 'on' && !device ? 'Waiting for WOW' : midi === 'denied' ? 'MIDI access unavailable' : ''}</span>
+            </div>
           </div>
-          <div className="scratch-midi">
-            {midiSupported && <button type="button" disabled={midi === 'requesting'} onClick={toggleMidi}>{midi === 'on' ? 'Disconnect WOW' : midi === 'requesting' ? 'Connecting…' : 'Connect WOW'}</button>}
-            {midi === 'on' && device && <span className="scratch-fader">Fader {faderCut === null ? '—' : faderCut ? 'cut' : 'open'}</span>}
-            <span role="status">{!midiSupported ? 'Web MIDI unavailable in this browser' : midi === 'on' && !device ? 'Waiting for WOW' : midi === 'denied' ? 'MIDI access unavailable' : ''}</span>
+          {catalogError && <p role="alert">{catalogError} <UiButton onClick={() => { setCatalogError(''); setCatalogAttempt(n => n + 1); }}>Retry</UiButton></p>}
+          {audioError && <p role="alert">{audioError}</p>}
+          <ScratchWaveform key={stationId} state={state} controller={getController} onGesture={(active, playing) => { dragging.current = active; platterActive.current = false; transportPlaying.current = playing; }} />
+          {history && state && (
+            <div className="scratch-transport">
+              <UiButton ref={pauseButton} onClick={togglePlaybackHere}>{state.playing ? 'Pause here' : 'Resume from here'}</UiButton>
+              {!state.followingLive && <UiButton onClick={returnToStream}>Return to live stream</UiButton>}
+            </div>
+          )}
+          <div className="scratch-effects">
+            <label className="scratch-field"><span>Root</span><UiSelect value={root} onChange={e => setRoot(Number(e.target.value))}>{NOTE_NAMES.map((n, i) => <option key={n} value={i}>{n}</option>)}</UiSelect></label>
+            <label className="scratch-field"><span>Chord</span><UiSelect value={chord} onChange={e => setChord(e.target.value)}>{Object.entries(CHORD_TYPES).map(([key, c]) => <option key={key} value={key}>{c.label}</option>)}</UiSelect></label>
+            <label className="scratch-field"><span>Resonance <output>{Math.round(resonance)}</output></span><input type="range" aria-label="Resonance" min="1" max="100" value={resonance} onChange={e => setResonance(Number(e.target.value))} /></label>
+            <label className="scratch-field"><span>Output <output>{Math.round(volume * 100)}%</output></span><input type="range" aria-label="Output volume" min="0" max="8" step="0.01" value={volume} onChange={e => setVolume(Number(e.target.value))} /></label>
           </div>
-        </div>
-        {midi === 'on' && device && <p className="scratch-hint">Slide the WOW fader fully left to cut the sound. Move it off the stop to hear it again.</p>}
-        <div className="scratch-effects">
-          <label className="scratch-field"><span>Root</span><select value={root} onChange={e => setRoot(Number(e.target.value))}>{NOTE_NAMES.map((n, i) => <option key={n} value={i}>{n}</option>)}</select></label>
-          <label className="scratch-field"><span>Chord</span><select value={chord} onChange={e => setChord(e.target.value)}>{Object.entries(CHORD_TYPES).map(([key, c]) => <option key={key} value={key}>{c.label}</option>)}</select></label>
-          <label className="scratch-field"><span>Resonance <output>{Math.round(resonance)}</output></span><input type="range" aria-label="Resonance" min="1" max="100" value={resonance} onChange={e => setResonance(Number(e.target.value))} /></label>
-          <label className="scratch-field"><span>Output <output>{Math.round(volume * 100)}%</output></span><input type="range" aria-label="Output volume" min="0" max="8" step="0.01" value={volume} onChange={e => setVolume(Number(e.target.value))} /></label>
+          {midi === 'on' && device && <ScratchMidiMonitor monitor={monitor} />}
         </div>
       </div>
     </main>

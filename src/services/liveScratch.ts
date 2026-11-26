@@ -8,6 +8,8 @@ export interface ScratchState {
   scrubbing: boolean;
   followingLive: boolean;
   cut: boolean;
+  effectiveRate: number;
+  rateLimit: 'live' | 'oldest' | null;
   /** Peak magnitudes in chronological order from oldestSeconds to liveSeconds. */
   peaks: Float32Array;
 }
@@ -15,6 +17,8 @@ export interface ScratchState {
 export interface LiveScratch {
   node: AudioWorkletNode;
   setPlaying(playing: boolean): void;
+  setPlaybackRate(rate: number): void;
+  movePlatter(deltaSeconds: number, velocity: number, elapsedSeconds: number): void;
   setRecording(recording: boolean): void;
   setCut(cut: boolean): void;
   scrubBy(deltaSeconds: number, elapsedSeconds?: number): void;
@@ -58,6 +62,8 @@ export async function createLiveScratch(
     node,
     setRecording: (value) => node.port.postMessage({ type: 'record', value }),
     setCut: (value) => node.port.postMessage({ type: 'cut', value }),
+    setPlaybackRate: (value) => node.port.postMessage({ type: 'rate', value }),
+    movePlatter: (delta, velocity, elapsed) => node.port.postMessage({ type: 'platter', delta, velocity, elapsed }),
     setPlaying: (value) => node.port.postMessage({ type: 'play', value }),
     scrubBy: (delta, elapsed) => node.port.postMessage({ type: 'scrub', delta, elapsed }),
     releaseScrub: () => node.port.postMessage({ type: 'release' }),
